@@ -9,7 +9,6 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import SMASVFXClient
@@ -29,16 +28,88 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.data: dict[str, Any] = {}
         self._reauth_entry: ConfigEntry | None = None
 
+    async def _try_login(
+        self, tenant: str, username: str, password: str
+    ) -> tuple[bool | str, dict[str, str]]:
+        """Create client, store pending data, and attempt login."""
+        errors: dict[str, str] = {}
+        clean_tenant = tenant.strip("/")
+        self.data = {
+            CONF_TENANT: clean_tenant,
+            CONF_USERNAME: username,
+            CONF_PASSWORD: password,
+        }
+
+        session = async_get_clientsession(self.hass)
+        self.client = SMASVFXClient(
+            session=session,
+            tenant=clean_tenant,
+            username=username,
+            password=password,
+            logger=_LOGGER,
+        )
+
+        try:
+            result = await self.client.login()
+        except Exception as err:
+            _LOGGER.exception("Authentication request failed: %s", err)
+            errors["base"] = "cannot_connect"
+            return False, errors
+
+        if result == "mfa_required":
+            return "mfa_required", errors
+        if not result:
+            errors["base"] = "invalid_auth"
+            return False, errors
+
+        return True, errors
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the initial step of the config flow."""
+        errors: dict[str, str] = {}
+        self._reauth_entry = None
+
+        if user_input is not None:
+            status, errors = await self._try_login(
+                tenant=user_input[CONF_TENANT],
+                username=user_input[CONF_USERNAME],
+                password=user_input[CONF_PASSWORD],
+            )
+            if status == "mfa_required":
+                return await self.async_step_mfa()
+            if status is True:
+                tenant = self.data[CONF_TENANT]
+                username = self.data[CONF_USERNAME]
+                await self.async_set_unique_id(f"{tenant}:{username}")
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(
+                    title=f"AQUAmatrix ({tenant})",
+                    data=self.data,
+                )
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_TENANT, default="SMASVFX"): str,
+                vol.Required(CONF_USERNAME): str,
+                vol.Required(CONF_PASSWORD): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="user",
+            data_schema=schema,
+            errors=errors,
+        )
+
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
         """Start re-authentication for an existing config entry."""
-        self._reauth_entry = self.hass.config_entries.async_get_entry(
-            self.context["entry_id"]
-        )
+        self._reauth_entry = self._get_reauth_entry()
         self.data = {
-            CONF_TENANT: entry_data.get(CONF_TENANT, "SMASVFX"),
-            CONF_USERNAME: entry_data.get(CONF_USERNAME, ""),
+            CONF_TENANT: str(entry_data.get(CONF_TENANT) or "SMASVFX").strip("/"),
+            CONF_USERNAME: str(entry_data.get(CONF_USERNAME) or ""),
             CONF_PASSWORD: "",
         }
         return await self.async_step_reauth_confirm()
@@ -50,39 +121,20 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            tenant = self.data.get(CONF_TENANT, "SMASVFX").strip("/")
-            username = user_input[CONF_USERNAME]
-            password = user_input[CONF_PASSWORD]
-
-            self.data = {
-                CONF_TENANT: tenant,
-                CONF_USERNAME: username,
-                CONF_PASSWORD: password,
-            }
-
-            session = async_get_clientsession(self.hass)
-            self.client = SMASVFXClient(
-                session=session,
+            tenant = str(self.data.get(CONF_TENANT) or "SMASVFX").strip("/")
+            status, errors = await self._try_login(
                 tenant=tenant,
-                username=username,
-                password=password,
-                logger=_LOGGER,
+                username=user_input[CONF_USERNAME],
+                password=user_input[CONF_PASSWORD],
             )
-
-            try:
-                login_result = await self.client.login()
-                if login_result == "mfa_required":
-                    return await self.async_step_mfa()
-                if login_result:
-                    assert self._reauth_entry is not None
-                    return self.async_update_reload_and_abort(
-                        self._reauth_entry,
-                        data=self.data,
-                    )
-                errors["base"] = "invalid_auth"
-            except Exception as err:
-                _LOGGER.exception("Re-authentication failed: %s", err)
-                errors["base"] = "invalid_auth"
+            if status == "mfa_required":
+                return await self.async_step_mfa()
+            if status is True:
+                reauth_entry = self._reauth_entry or self._get_reauth_entry()
+                return self.async_update_reload_and_abort(
+                    reauth_entry,
+                    data=self.data,
+                )
 
         schema = vol.Schema(
             {
@@ -111,8 +163,8 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 success = await self.client.verify_mfa(code)
                 if success:
-                    tenant = self.data[CONF_TENANT].strip("/")
-                    username = self.data[CONF_USERNAME]
+                    tenant = str(self.data.get(CONF_TENANT) or "SMASVFX").strip("/")
+                    username = str(self.data.get(CONF_USERNAME) or "")
 
                     if self._reauth_entry is not None:
                         return self.async_update_reload_and_abort(
@@ -142,11 +194,4 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(
-        config_entry: ConfigEntry,
-    ) -> config_entries.OptionsFlow:
-        """Return options flow handler if needed."""
-        raise NotImplementedError
 
