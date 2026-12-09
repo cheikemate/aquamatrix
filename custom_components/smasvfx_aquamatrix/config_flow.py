@@ -34,7 +34,7 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Create client, store pending data, and attempt login."""
         errors: dict[str, str] = {}
         clean_tenant = tenant.strip("/")
-        base_url = f"https://www.aquamatrix.pt/{clean_tenant}"
+        base_url = "https://www.aquamatrix.pt"
         self.data = {
             CONF_TENANT: clean_tenant,
             CONF_USERNAME: username,
@@ -195,4 +195,5 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=schema,
             errors=errors,
         )
-        
+
+
