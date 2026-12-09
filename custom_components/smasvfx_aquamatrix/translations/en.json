@@ -9,15 +9,32 @@
           "username": "Username",
           "password": "Password"
         }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate AQUAmatrix",
+        "description": "Your session requires verification. Please confirm your credentials to continue.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "mfa": {
+        "title": "Two-Factor Authentication",
+        "description": "Enter the verification code sent by the AQUAmatrix portal.",
+        "data": {
+          "verification_code": "Verification code"
+        }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to AQUAmatrix portal.",
       "invalid_auth": "Invalid authentication credentials.",
+      "invalid_mfa_code": "Invalid or expired verification code.",
       "unknown": "Unexpected error occurred."
     },
     "abort": {
-      "already_configured": "This account is already configured."
+      "already_configured": "This account is already configured.",
+      "reauth_successful": "Re-authentication was successful."
     }
   },
   "entity": {
@@ -55,3 +72,5 @@
     }
   }
 }
+
+
