@@ -31,6 +31,8 @@ class SMASVFXClient:
         self._password = password
         self._logger = logger
         self._rvt: str | None = None
+        self._mfa_url: str | None = None
+        self._mfa_html: str | None = None
 
     def _url(self, path: str) -> str:
         """Construct a full URL for the given path."""
@@ -53,49 +55,77 @@ class SMASVFXClient:
             raise Exception(f"Login GET failed: {resp.status}")
         return login_url, text
 
-    def _parse_login_form(self, base_url: str, html: str) -> tuple[str, dict[str, str], str, str]:
-        """Parse the login form to extract the action URL and fields."""
+    def _parse_post_form(
+        self, page_url: str, html: str
+    ) -> tuple[str, dict[str, str], list[tuple[str, str]]]:
+        """Parse the first POST form on a page into (action_url, hidden/checked fields, text_inputs)."""
         form_re = re.compile(
-            r'<form[^>]*method=["\\\']?post["\\\']?[^>]*>(.*?)</form>', re.I | re.S
+            r'<form[^>]*method=["\']?post["\']?[^>]*>(.*?)</form>', re.I | re.S
         )
         mform = form_re.search(html)
         if not mform:
-            raise Exception("Login form not found")
+            raise Exception(f"POST form not found at {page_url}")
+
         form_html = mform.group(0)
-        action_m = re.search(r'action=["\\\']([^"\\\']*)["\\\']', form_html, re.I)
+        action_m = re.search(r'action=["\']([^"\']*)["\']', form_html, re.I)
         action = action_m.group(1) if action_m else ""
-        action_url = urljoin(base_url, action) if action else base_url
+        action_url = urljoin(page_url, action) if action else page_url
+
         inputs = re.findall(r"<input[^>]*>", form_html, re.I)
         data: dict[str, str] = {}
-        username_candidates: list[str] = []
-        password_name: str | None = None
+        text_inputs: list[tuple[str, str]] = []
+        radio_groups: dict[str, list[tuple[str, bool]]] = {}
+
         for inp in inputs:
-            name_m = re.search(r'name=["\\\']([^"\\\']+)["\\\']', inp, re.I)
+            name_m = re.search(r'name=["\']([^"\']+)["\']', inp, re.I)
             if not name_m:
                 continue
             name = name_m.group(1)
-            type_m = re.search(r'type=["\\\']([^"\\\']+)["\\\']', inp, re.I)
+            type_m = re.search(r'type=["\']([^"\']+)["\']', inp, re.I)
             itype = type_m.group(1).lower() if type_m else "text"
-            val_m = re.search(r'value=["\\\']([^"\\\']*)["\\\']', inp, re.I)
+            val_m = re.search(r'value=["\']([^"\']*)["\']', inp, re.I)
             value = val_m.group(1) if val_m else ""
-            if "__RequestVerificationToken" in name:
+
+            if "__RequestVerificationToken" in name or itype == "hidden":
                 data[name] = value
+            elif itype == "radio":
+                is_checked = bool(re.search(r"\bchecked\b", inp, re.I))
+                radio_groups.setdefault(name, []).append((value, is_checked))
+            elif itype in ("submit", "button", "image", "reset"):
                 continue
+            else:
+                text_inputs.append((name, itype))
+
+        # Pick checked radio option or default to the first option in each radio group
+        for rname, options in radio_groups.items():
+            chosen = next((val for val, chk in options if chk), options[0][0])
+            data[rname] = chosen
+
+        return action_url, data, text_inputs
+
+    def _parse_login_form(self, base_url: str, html: str) -> tuple[str, dict[str, str], str, str]:
+        """Parse the login form to extract the action URL and fields."""
+        action_url, data, text_inputs = self._parse_post_form(base_url, html)
+        username_candidates: list[str] = []
+        password_name: str | None = None
+
+        for name, itype in text_inputs:
             if itype == "password":
                 password_name = name
-                continue
-            if itype == "hidden":
-                data[name] = value
-                continue
-            username_candidates.append(name)
+            else:
+                username_candidates.append(name)
 
-        user_field = "UserCode" if "UserCode" in username_candidates else (username_candidates[0] if username_candidates else "Email")
+        user_field = (
+            "UserCode"
+            if "UserCode" in username_candidates
+            else (username_candidates[0] if username_candidates else "Email")
+        )
         if password_name is None:
             password_name = "Password"
 
         data[user_field] = self._username
         data[password_name] = self._password
-        if "RememberMe" in (n for n in data) or "RememberMe" in html:
+        if "RememberMe" in data or "RememberMe" in html:
             data["RememberMe"] = "true"
 
         self._logger.debug(
@@ -106,8 +136,38 @@ class SMASVFXClient:
         )
         return action_url, data, user_field, password_name
 
+    async def _trigger_mfa_send(self, page_url: str, html: str) -> tuple[str, str]:
+        """If on the MFA delivery selection screen ('Validação' -> 'Enviar'), submit it to send the code."""
+        action_url, data, text_inputs = self._parse_post_form(page_url, html)
+        # If there is no visible text/number code input yet, this form is the delivery selection ('Enviar') step
+        non_password_inputs = [n for n, t in text_inputs if t != "password"]
+        if non_password_inputs:
+            self._logger.debug("SMASVFX MFA page already has code input(s): %s", non_password_inputs)
+            return page_url, html
+
+        self._logger.debug(
+            "SMASVFX submitting MFA delivery selection ('Enviar') to %s with keys=%s",
+            action_url,
+            list(data.keys()),
+        )
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": self._base,
+            "Referer": page_url,
+            "User-Agent": "HomeAssistant",
+        }
+        resp, next_html = await self._fetch(
+            "POST", action_url, data=data, headers=headers, allow_redirects=True
+        )
+        if resp.status >= 400:
+            raise Exception(f"MFA delivery selection POST failed: {resp.status}")
+        return str(resp.url), next_html
+
     async def login(self) -> str:
         """Perform login and trigger email MFA code."""
+        self._mfa_url = None
+        self._mfa_html = None
+
         login_url, html = await self._get_login_page()
         action_url, data, _, _ = self._parse_login_form(login_url, html)
         headers = {
@@ -125,8 +185,19 @@ class SMASVFXClient:
         final_url = str(resp.url)
         self._logger.debug("SMASVFX login final_url: %s", final_url)
 
-        if "VerifyCode" in final_url or "Código" in text or "Confirm" in text or "Verification" in text:
-            self._logger.info("SMASVFX MFA verification code triggered.")
+        is_mfa = (
+            "TwoFactorAuth" in final_url
+            or "VerifyCode" in final_url
+            or "Validação" in text
+            or "código de segurança" in text.lower()
+            or "Código" in text
+            or "Verification" in text
+        )
+        if is_mfa:
+            mfa_url, mfa_html = await self._trigger_mfa_send(final_url, text)
+            self._mfa_url = mfa_url
+            self._mfa_html = mfa_html
+            self._logger.info("SMASVFX MFA verification code triggered (next_url=%s).", mfa_url)
             return "mfa_required"
 
         try:
@@ -137,35 +208,55 @@ class SMASVFXClient:
 
     async def verify_mfa(self, code: str) -> bool:
         """Submit the email verification MFA code."""
-        verify_url = self._url("Account/VerifyCode")
-        headers = {"User-Agent": "HomeAssistant", "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.8"}
+        page_url = self._mfa_url or self._url("Account/TwoFactorAuth")
+        html = self._mfa_html
 
-        resp, text = await self._fetch("GET", verify_url, headers=headers)
+        if not html:
+            headers = {"User-Agent": "HomeAssistant", "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.8"}
+            _, html = await self._fetch("GET", page_url, headers=headers)
 
-        m = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', text, re.I)
-        token = m.group(1) if m else (self._rvt or "")
+        action_url, payload, text_inputs = self._parse_post_form(page_url, html)
+        code_field = next(
+            (name for name, _ in text_inputs if "code" in name.lower() or "token" in name.lower() or "pin" in name.lower()),
+            text_inputs[0][0] if text_inputs else "Code",
+        )
+        payload[code_field] = code.strip()
+        if "RememberBrowser" in payload or "RememberBrowser" in html:
+            payload["RememberBrowser"] = "true"
+        if "RememberMachine" in payload or "RememberMachine" in html:
+            payload["RememberMachine"] = "true"
 
-        payload = {
-            "__RequestVerificationToken": token,
-            "Code": code,
-        }
+        self._logger.debug(
+            "SMASVFX verify_mfa posting to %s using field=%s (all keys=%s)",
+            action_url,
+            code_field,
+            list(payload.keys()),
+        )
         post_headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Origin": self._base,
-            "Referer": verify_url,
+            "Referer": page_url,
             "User-Agent": "HomeAssistant",
         }
         resp, text = await self._fetch(
-            "POST", verify_url, data=payload, headers=post_headers, allow_redirects=True
+            "POST", action_url, data=payload, headers=post_headers, allow_redirects=True
         )
         self._logger.debug("SMASVFX verify_mfa post status=%s final_url=%s", resp.status, resp.url)
 
         if resp.status >= 400:
             return False
 
+        # Save updated HTML in case the user entered a wrong code and needs to retry with a fresh token
+        self._mfa_url = str(resp.url)
+        self._mfa_html = text
+
+        if "Account/Login" in str(resp.url) or "TwoFactorAuth" in str(resp.url) or "VerifyCode" in str(resp.url):
+            if "inválid" in text.lower() or "incorreto" in text.lower() or "código" in text.lower():
+                return False
+
         try:
             await self._refresh_page_token()
-            return True
+            return bool(self._rvt)
         except Exception:
             return not ("inválid" in text.lower() or "incorreto" in text.lower())
 
@@ -181,6 +272,9 @@ class SMASVFXClient:
         """Refresh the page verification token."""
         url = self._url("ReadingsAndConsumptions")
         resp, text = await self._fetch("GET", url, headers={"User-Agent": "HomeAssistant"})
+        if "Account/Login" in str(resp.url) or "TwoFactorAuth" in str(resp.url):
+            self._rvt = None
+            raise Exception("Session not authenticated")
         m = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', text, re.I)
         if m:
             self._rvt = m.group(1)
@@ -249,7 +343,6 @@ class SMASVFXClient:
                 last_exc = e
                 self._logger.debug("SMASVFX path failed %s -> %s", p, e)
 
-        # If all paths failed because of an MFA trigger or session expiry, chain it here:
         if last_exc and "MFA" in str(last_exc):
             raise Exception("MFA challenge triggered during runtime.") from last_exc
 
@@ -258,14 +351,14 @@ class SMASVFXClient:
     async def get_last_reading(self) -> Any:
         """Retrieve the last meter reading."""
         return await self._try_paths(
-            ["ReadingsAndConsumptions/GetLastReadingInfo", "Readings/GetLastReadingInfo"],
+            ["ReadingsAndConsumptions/GetLastReadingInfo"],
             "ReadingsAndConsumptions",
         )
 
     async def get_consumptions_graph(self) -> Any:
         """Retrieve the consumption graph data."""
         return await self._try_paths(
-            ["ReadingsAndConsumptions/GetConsumptionsGraph", "Readings/GetConsumptionsGraph"],
+            ["ReadingsAndConsumptions/GetConsumptionsGraph"],
             "ReadingsAndConsumptions",
         )
 
@@ -276,6 +369,4 @@ class SMASVFXClient:
     async def get_billing_info(self) -> Any:
         """Retrieve billing and debt information."""
         return await self._get_json("Billing/GetBillingInfo", "Home/Index")
-
-
 
