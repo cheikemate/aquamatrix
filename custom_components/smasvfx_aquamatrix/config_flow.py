@@ -1,28 +1,21 @@
-"""Config flow for AQUAmatrix SMASVFX integration with MFA support."""
-
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from typing import Any
 
 import voluptuous as vol
+
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import SMASVFXClient
-from .const import CONF_PASSWORD, CONF_TENANT, CONF_USERNAME, DEFAULT_BASE_URL, DOMAIN
+from .const import CONF_TENANT, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
-
-DATA_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_TENANT, default="SMASVFX"): str,
-        vol.Required(CONF_USERNAME): str,
-        vol.Required(CONF_PASSWORD): str,
-    }
-)
 
 
 class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -32,60 +25,108 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         """Initialize the config flow."""
-        self.data: dict[str, Any] = {}
         self.client: SMASVFXClient | None = None
+        self.data: dict[str, Any] = {}
+        self._reauth_entry: ConfigEntry | None = None
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Handle the initial credential step."""
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Start re-authentication for an existing config entry."""
+        self._reauth_entry = self.hass.config_entries.async_get_entry(
+            self.context["entry_id"]
+        )
+        self.data = {
+            CONF_TENANT: entry_data.get(CONF_TENANT, "SMASVFX"),
+            CONF_USERNAME: entry_data.get(CONF_USERNAME, ""),
+            CONF_PASSWORD: "",
+        }
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm credentials during re-authentication."""
         errors: dict[str, str] = {}
-        if user_input is not None:
-            self.data = user_input
-            session = async_get_clientsession(self.hass)
-            tenant = user_input[CONF_TENANT].strip("/")
 
+        if user_input is not None:
+            tenant = self.data.get(CONF_TENANT, "SMASVFX").strip("/")
+            username = user_input[CONF_USERNAME]
+            password = user_input[CONF_PASSWORD]
+
+            self.data = {
+                CONF_TENANT: tenant,
+                CONF_USERNAME: username,
+                CONF_PASSWORD: password,
+            }
+
+            session = async_get_clientsession(self.hass)
             self.client = SMASVFXClient(
-                session,
-                DEFAULT_BASE_URL,
-                tenant,
-                user_input[CONF_USERNAME],
-                user_input[CONF_PASSWORD],
-                _LOGGER,
+                session=session,
+                tenant=tenant,
+                username=username,
+                password=password,
+                logger=_LOGGER,
             )
 
             try:
-                result = await self.client.login()
-                if result == "mfa_required":
+                login_result = await self.client.login()
+                if login_result == "mfa_required":
                     return await self.async_step_mfa()
-                elif result == "success":
-                    await self.async_set_unique_id(f"{tenant}:{user_input[CONF_USERNAME]}")
-                    self._abort_if_unique_id_configured()
-                    return self.async_create_entry(
-                        title=f"AQUAmatrix ({tenant})", data=user_input
+                if login_result:
+                    assert self._reauth_entry is not None
+                    return self.async_update_reload_and_abort(
+                        self._reauth_entry,
+                        data=self.data,
                     )
+                errors["base"] = "invalid_auth"
             except Exception as err:
-                _LOGGER.exception("Login failed: %s", err)
-                errors["base"] = "cannot_connect"
+                _LOGGER.exception("Re-authentication failed: %s", err)
+                errors["base"] = "invalid_auth"
 
-        return self.async_show_form(step_id="user", data_schema=DATA_SCHEMA, errors=errors)
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_USERNAME,
+                    default=self.data.get(CONF_USERNAME, ""),
+                ): str,
+                vol.Required(CONF_PASSWORD): str,
+            }
+        )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=schema,
+            errors=errors,
+        )
 
-    async def async_step_mfa(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Handle the MFA verification code step."""
+    async def async_step_mfa(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle the MFA verification code step for both user and reauth flows."""
         errors: dict[str, str] = {}
+
         if user_input is not None:
+            assert self.client is not None
             code = user_input["verification_code"]
-            assert self.client is not None  # Satisfies Mypy type check
             try:
                 success = await self.client.verify_mfa(code)
                 if success:
                     tenant = self.data[CONF_TENANT].strip("/")
                     username = self.data[CONF_USERNAME]
+
+                    if self._reauth_entry is not None:
+                        return self.async_update_reload_and_abort(
+                            self._reauth_entry,
+                            data=self.data,
+                        )
+
                     await self.async_set_unique_id(f"{tenant}:{username}")
                     self._abort_if_unique_id_configured()
                     return self.async_create_entry(
-                        title=f"AQUAmatrix ({tenant})", data=self.data
+                        title=f"AQUAmatrix ({tenant})",
+                        data=self.data,
                     )
-                else:
-                    errors["base"] = "invalid_mfa_code"
+                errors["base"] = "invalid_mfa_code"
             except Exception as err:
                 _LOGGER.exception("MFA verification failed: %s", err)
                 errors["base"] = "invalid_mfa_code"
@@ -101,45 +142,11 @@ class SMASVFXConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
-        """Handle import from YAML."""
-        tenant = import_data.get(CONF_TENANT, "SMASVFX").strip("/")
-        username = import_data.get(CONF_USERNAME, "")
-        await self.async_set_unique_id(f"{tenant}:{username}")
-        self._abort_if_unique_id_configured()
-        return await self.async_step_user(import_data)
-
     @staticmethod
     @callback
     def async_get_options_flow(
-        _config_entry: config_entries.ConfigEntry,
-    ) -> SMASVFXOptionsFlowHandler:
-        """Get the options flow for this handler."""
-        return SMASVFXOptionsFlowHandler()
-
-
-class SMASVFXOptionsFlowHandler(config_entries.OptionsFlow):
-    """Handle AQUAmatrix SMASVFX options."""
-
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Manage the options."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_USERNAME,
-                        default=self.config_entry.data.get(CONF_USERNAME),
-                    ): str,
-                    vol.Required(
-                        CONF_PASSWORD,
-                        default=self.config_entry.data.get(CONF_PASSWORD),
-                    ): str,
-                }
-            ),
-        )
-
+        config_entry: ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        """Return options flow handler if needed."""
+        raise NotImplementedError
 
