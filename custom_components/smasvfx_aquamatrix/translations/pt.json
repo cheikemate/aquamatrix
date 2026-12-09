@@ -9,15 +9,32 @@
           "username": "Utilizador",
           "password": "Palavra-passe"
         }
+      },
+      "reauth_confirm": {
+        "title": "Reautenticar AQUAmatrix",
+        "description": "A sua sessão requer verificação. Confirme as suas credenciais para continuar.",
+        "data": {
+          "username": "Utilizador",
+          "password": "Palavra-passe"
+        }
+      },
+      "mfa": {
+        "title": "Autenticação de dois fatores",
+        "description": "Insira o código de verificação enviado pelo portal AQUAmatrix.",
+        "data": {
+          "verification_code": "Código de verificação"
+        }
       }
     },
     "error": {
       "cannot_connect": "Falha ao ligar ao portal AQUAmatrix.",
       "invalid_auth": "Credenciais de autenticação inválidas.",
+      "invalid_mfa_code": "Código de verificação inválido ou expirado.",
       "unknown": "Ocorreu um erro inesperado."
     },
     "abort": {
-      "already_configured": "Esta conta já está configurada."
+      "already_configured": "Esta conta já está configurada.",
+      "reauth_successful": "A reautenticação foi concluída com sucesso."
     }
   },
   "entity": {
@@ -55,3 +72,4 @@
     }
   }
 }
+
