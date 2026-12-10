@@ -58,12 +58,15 @@ class SMASVFXClient:
     def _parse_post_form(
         self, page_url: str, html: str
     ) -> tuple[str, dict[str, str], list[tuple[str, str]]]:
-        """Parse the first POST form on a page into (action_url, hidden/checked fields, text_inputs)."""
-        form_re = re.compile(
-            r'<form[^>]*method=["\']?post["\']?[^>]*>(.*?)</form>', re.I | re.S
-        )
+        """Parse a form on a page into (action_url, hidden/checked fields, text_inputs)."""
+        form_re = re.compile(r"<form\b[^>]*>(.*?)</form>", re.I | re.S)
         mform = form_re.search(html)
         if not mform:
+            self._logger.debug(
+                "SMASVFX no <form> at %s; html_head=%s",
+                page_url,
+                html[:800],
+            )
             raise Exception(f"POST form not found at {page_url}")
 
         form_html = mform.group(0)
@@ -96,7 +99,6 @@ class SMASVFXClient:
             else:
                 text_inputs.append((name, itype))
 
-        # Pick checked radio option or default to the first option in each radio group
         for rname, options in radio_groups.items():
             chosen = next((val for val, chk in options if chk), options[0][0])
             data[rname] = chosen
@@ -139,7 +141,6 @@ class SMASVFXClient:
     async def _trigger_mfa_send(self, page_url: str, html: str) -> tuple[str, str]:
         """If on the MFA delivery selection screen ('Validação' -> 'Enviar'), submit it to send the code."""
         action_url, data, text_inputs = self._parse_post_form(page_url, html)
-        # If there is no visible text/number code input yet, this form is the delivery selection ('Enviar') step
         non_password_inputs = [n for n, t in text_inputs if t != "password"]
         if non_password_inputs:
             self._logger.debug("SMASVFX MFA page already has code input(s): %s", non_password_inputs)
@@ -215,21 +216,37 @@ class SMASVFXClient:
             headers = {"User-Agent": "HomeAssistant", "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.8"}
             _, html = await self._fetch("GET", page_url, headers=headers)
 
-        action_url, payload, text_inputs = self._parse_post_form(page_url, html)
-        code_field = next(
-            (name for name, _ in text_inputs if "code" in name.lower() or "token" in name.lower() or "pin" in name.lower()),
-            text_inputs[0][0] if text_inputs else "Code",
-        )
-        payload[code_field] = code.strip()
-        if "RememberBrowser" in payload or "RememberBrowser" in html:
+        try:
+            action_url, payload, text_inputs = self._parse_post_form(page_url, html)
+            code_field = next(
+                (
+                    name
+                    for name, _ in text_inputs
+                    if any(k in name.lower() for k in ("code", "token", "pin", "otp"))
+                ),
+                text_inputs[0][0] if text_inputs else "Code",
+            )
+            payload[code_field] = code.strip()
+        except Exception:
+            token_m = re.search(
+                r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', html or "", re.I
+            )
+            token = token_m.group(1) if token_m else (self._rvt or "")
+            action_url = (
+                self._url("Account/TwoFactorAuth") if "SubmitContact" in page_url else page_url
+            )
+            payload = {"Code": code.strip()}
+            if token:
+                payload["__RequestVerificationToken"] = token
+
+        if "RememberBrowser" in payload or "RememberBrowser" in (html or ""):
             payload["RememberBrowser"] = "true"
-        if "RememberMachine" in payload or "RememberMachine" in html:
+        if "RememberMachine" in payload or "RememberMachine" in (html or ""):
             payload["RememberMachine"] = "true"
 
         self._logger.debug(
-            "SMASVFX verify_mfa posting to %s using field=%s (all keys=%s)",
+            "SMASVFX verify_mfa posting to %s (keys=%s)",
             action_url,
-            code_field,
             list(payload.keys()),
         )
         post_headers = {
@@ -246,19 +263,18 @@ class SMASVFXClient:
         if resp.status >= 400:
             return False
 
-        # Save updated HTML in case the user entered a wrong code and needs to retry with a fresh token
         self._mfa_url = str(resp.url)
         self._mfa_html = text
 
-        if "Account/Login" in str(resp.url) or "TwoFactorAuth" in str(resp.url) or "VerifyCode" in str(resp.url):
-            if "inválid" in text.lower() or "incorreto" in text.lower() or "código" in text.lower():
-                return False
+        lower_text = text.lower()
+        if any(err_word in lower_text for err_word in ("inválid", "incorreto", "expirad")):
+            return False
 
         try:
             await self._refresh_page_token()
             return bool(self._rvt)
         except Exception:
-            return not ("inválid" in text.lower() or "incorreto" in text.lower())
+            return "Account/Login" not in str(resp.url) and "TwoFactorAuth" not in str(resp.url)
 
     def _extract_cookie_token(self) -> str | None:
         """Extract the request verification token from cookies."""
