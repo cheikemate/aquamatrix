@@ -33,6 +33,7 @@ class SMASVFXClient:
         self._rvt: str | None = None
         self._mfa_url: str | None = None
         self._mfa_html: str | None = None
+        self._mfa_verified: bool = False
 
     def _url(self, path: str) -> str:
         """Construct a full URL for the given path."""
@@ -55,7 +56,9 @@ class SMASVFXClient:
             raise Exception(f"Login GET failed: {resp.status}")
         return login_url, text
 
-    def _extract_form_html(self, html: str, form_id: str | None = None, action_substr: str | None = None) -> str | None:
+    def _extract_form_html(
+        self, html: str, form_id: str | None = None, action_substr: str | None = None
+    ) -> str | None:
         """Extract a specific <form> block by id or action substring, or the first form."""
         for m in re.finditer(r"<form\b[^>]*>(.*?)</form>", html, re.I | re.S):
             form_tag_and_body = m.group(0)
@@ -108,7 +111,11 @@ class SMASVFXClient:
         return action_url, data, text_inputs
 
     def _parse_post_form(
-        self, page_url: str, html: str, form_id: str | None = None, action_substr: str | None = None
+        self,
+        page_url: str,
+        html: str,
+        form_id: str | None = None,
+        action_substr: str | None = None,
     ) -> tuple[str, dict[str, str], list[tuple[str, str]]]:
         """Parse a form on a page into (action_url, hidden/checked fields, text_inputs)."""
         form_html = self._extract_form_html(html, form_id=form_id, action_substr=action_substr)
@@ -181,13 +188,18 @@ class SMASVFXClient:
             "Referer": page_url,
             "User-Agent": "HomeAssistant",
         }
-        resp, body = await self._fetch("POST", action_url, data=data, headers=headers, allow_redirects=True)
-        self._logger.debug("SMASVFX SubmitContact response status=%s body=%s", resp.status, body[:300])
+        resp, body = await self._fetch(
+            "POST", action_url, data=data, headers=headers, allow_redirects=True
+        )
+        self._logger.debug(
+            "SMASVFX SubmitContact response status=%s body=%s", resp.status, body[:300]
+        )
 
     async def login(self) -> str:
         """Perform login and trigger email MFA code."""
         self._mfa_url = None
         self._mfa_html = None
+        self._mfa_verified = False
 
         login_url, html = await self._get_login_page()
         action_url, data, _, _ = self._parse_login_form(login_url, html)
@@ -215,7 +227,6 @@ class SMASVFXClient:
             or "código de segurança" in text.lower()
         )
         if is_mfa:
-            # Keep the TwoFactorAuth page URL and HTML so verify_mfa can read #otpForm
             self._mfa_url = final_url
             self._mfa_html = text
             await self._trigger_mfa_send(final_url, text)
@@ -230,6 +241,9 @@ class SMASVFXClient:
 
     async def verify_mfa(self, code: str) -> bool:
         """Submit the email verification MFA code via #otpForm (SubmitOTP)."""
+        if self._mfa_verified:
+            return True
+
         page_url = self._mfa_url or self._url("Account/TwoFactorAuth")
         html = self._mfa_html
 
@@ -263,25 +277,39 @@ class SMASVFXClient:
         resp, text = await self._fetch(
             "POST", action_url, data=payload, headers=post_headers, allow_redirects=True
         )
-        self._logger.debug("SMASVFX verify_mfa post status=%s final_url=%s body=%s", resp.status, resp.url, text[:300])
+        self._logger.debug(
+            "SMASVFX verify_mfa post status=%s final_url=%s body=%s",
+            resp.status,
+            resp.url,
+            text[:300],
+        )
 
         if resp.status >= 400:
             return False
 
-        # Check if the server returned JSON like {"Succeeded": true/false, "RedirectUrl": "..."}
         stripped = text.strip()
         if stripped.startswith("{"):
             try:
                 parsed = json.loads(stripped)
-                succeeded = parsed.get("Succeeded") if "Succeeded" in parsed else parsed.get("succeeded")
-                if succeeded is False:
+                succeeded = (
+                    parsed.get("Succeeded") if "Succeeded" in parsed else parsed.get("succeeded")
+                )
+                if not succeeded:
                     return False
+
+                self._mfa_verified = True
                 redirect_url = parsed.get("RedirectUrl") or parsed.get("redirectUrl")
                 if redirect_url:
                     target_url = urljoin(str(resp.url), str(redirect_url))
                     await self._fetch("GET", target_url, headers={"User-Agent": "HomeAssistant"})
+                try:
+                    await self._refresh_page_token()
+                except Exception as err:
+                    self._logger.debug("SMASVFX post-MFA token refresh deferred: %s", err)
+                return True
             except Exception as err:
                 self._logger.debug("SMASVFX could not parse OTP JSON response: %s", err)
+                return False
 
         lower_text = text.lower()
         if any(err_word in lower_text for err_word in ("inválid", "incorreto", "expirad")):
@@ -289,7 +317,8 @@ class SMASVFXClient:
 
         try:
             await self._refresh_page_token()
-            return bool(self._rvt)
+            self._mfa_verified = True
+            return True
         except Exception:
             return False
 
@@ -402,6 +431,5 @@ class SMASVFXClient:
     async def get_billing_info(self) -> Any:
         """Retrieve billing and debt information."""
         return await self._get_json("Billing/GetBillingInfo", "Home/Index")
-
 
 
