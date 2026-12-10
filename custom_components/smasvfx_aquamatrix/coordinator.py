@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import SMASVFXClient
@@ -34,11 +35,20 @@ class SMASVFXCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         results: dict[str, Any] = {}
         errors: list[str] = []
 
-        try:
-            if not getattr(self.client, "_rvt", None):
-                await self.client.login()
-        except Exception as e:
-            errors.append(f"login: {e}")
+        if not getattr(self.client, "_rvt", None):
+            try:
+                await self.client._refresh_page_token()
+            except Exception:
+                try:
+                    login_res = await self.client.login()
+                    if login_res == "mfa_required":
+                        raise ConfigEntryAuthFailed(
+                            "Two-factor authentication code required."
+                        )
+                except ConfigEntryAuthFailed:
+                    raise
+                except Exception as e:
+                    errors.append(f"login: {e}")
 
         async def get_safe(key: str, coro: Any) -> None:
             """Safely fetch data and handle errors."""
@@ -56,4 +66,11 @@ class SMASVFXCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.logger.debug("SMASVFX update ok keys=%s errors=%s", list(results.keys()), errors)
             return results
 
-        raise UpdateFailed("; ".join(errors) if errors else "No data")
+        joined_errors = "; ".join(errors) if errors else "No data"
+        if "MFA" in joined_errors or "Session not authenticated" in joined_errors:
+            raise ConfigEntryAuthFailed(joined_errors)
+
+        raise UpdateFailed(joined_errors)
+
+
+
