@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import SMASVFXClient
 
-UPDATE_INTERVAL = timedelta(hours=6)
+UPDATE_INTERVAL = timedelta(minutes=30)
 
 
 class SMASVFXCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -38,17 +38,10 @@ class SMASVFXCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not getattr(self.client, "_rvt", None):
             try:
                 await self.client._refresh_page_token()
-            except Exception:
-                try:
-                    login_res = await self.client.login()
-                    if login_res == "mfa_required":
-                        raise ConfigEntryAuthFailed(
-                            "Two-factor authentication code required."
-                        )
-                except ConfigEntryAuthFailed:
-                    raise
-                except Exception as e:
-                    errors.append(f"login: {e}")
+            except Exception as err:
+                raise ConfigEntryAuthFailed(
+                    "Session expired; two-factor authentication required."
+                ) from err
 
         async def get_safe(key: str, coro: Any) -> None:
             """Safely fetch data and handle errors."""
@@ -71,6 +64,4 @@ class SMASVFXCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise ConfigEntryAuthFailed(joined_errors)
 
         raise UpdateFailed(joined_errors)
-
-
 
